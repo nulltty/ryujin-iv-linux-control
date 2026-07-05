@@ -1,0 +1,3 @@
+# Opsional: izinkan akses non-root ke ROG Ryuo IV (0b05:1c76)
+# Copy ke /etc/udev/rules.d/ lalu: sudo udevadm control --reload && sudo udevadm trigger
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0b05", ATTRS{idProduct}=="1c76", MODE="0666", TAG+="uaccess"

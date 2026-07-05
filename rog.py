@@ -9,7 +9,182 @@ import usb.util
 import json
 import time
 import os
+import signal
 import subprocess
+
+# Flag untuk graceful shutdown (systemd kirim SIGTERM saat stop/reboot)
+_shutdown = False
+
+def _handle_sigterm(signum, frame):
+    global _shutdown
+    _shutdown = True
+
+signal.signal(signal.SIGTERM, _handle_sigterm)
+
+
+# Cache path sysfs dGPU AMD supaya tidak scan ulang tiap detik
+_AMD_GPU_PATH = None
+
+def _find_amd_dgpu() -> str | None:
+    """
+    Cari dGPU AMD via sysfs: vendor 0x1002, pilih yang VRAM paling besar
+    (membedakan RX 9070 XT dari iGPU Raphael yang share RAM).
+    Return path ke .../cardN/device atau None.
+    """
+    global _AMD_GPU_PATH
+    if _AMD_GPU_PATH and os.path.exists(_AMD_GPU_PATH):
+        return _AMD_GPU_PATH
+
+    import glob
+    best, best_vram = None, -1
+    for dev in glob.glob('/sys/class/drm/card[0-9]*/device'):
+        try:
+            with open(os.path.join(dev, 'vendor')) as f:
+                if f.read().strip() != '0x1002':
+                    continue
+            if not os.path.exists(os.path.join(dev, 'gpu_busy_percent')):
+                continue
+            vram_path = os.path.join(dev, 'mem_info_vram_total')
+            vram = 0
+            if os.path.exists(vram_path):
+                with open(vram_path) as f:
+                    vram = int(f.read().strip())
+            if vram > best_vram:
+                best, best_vram = dev, vram
+        except Exception:
+            continue
+
+    _AMD_GPU_PATH = best
+    return best
+
+
+def _read_sysfs_int(path: str, default: int = 0) -> int:
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except Exception:
+        return default
+
+
+# Cache backend GPU yang terdeteksi: 'nvidia', 'amd', atau None
+_GPU_BACKEND = 'unset'
+
+def _detect_gpu_backend() -> str | None:
+    """
+    Deteksi sekali GPU mana yang tersedia:
+    - 'nvidia' jika nvidia-smi ada dan bisa jalan (driver loaded)
+    - 'amd'    jika ada dGPU amdgpu di sysfs
+    Jika keduanya ada, NVIDIA diprioritaskan (biasanya jadi primary
+    di sistem hybrid) — ubah urutan cek jika mau sebaliknya.
+    """
+    global _GPU_BACKEND
+    if _GPU_BACKEND != 'unset':
+        return _GPU_BACKEND
+
+    import shutil
+    backend = None
+
+    if shutil.which('nvidia-smi'):
+        try:
+            subprocess.check_output(
+                ['nvidia-smi', '-L'], timeout=3,
+                text=True, stderr=subprocess.DEVNULL
+            )
+            backend = 'nvidia'
+        except Exception:
+            pass  # binary ada tapi driver tidak jalan → coba AMD
+
+    if backend is None and _find_amd_dgpu():
+        backend = 'amd'
+
+    _GPU_BACKEND = backend
+    print(f"  [info] GPU backend: {backend or 'tidak terdeteksi'}")
+    return backend
+
+
+def _collect_gpu_nvidia() -> dict:
+    """Baca stats GPU NVIDIA via nvidia-smi (GPU 0)."""
+    out = subprocess.check_output(
+        ['nvidia-smi',
+         '--query-gpu=temperature.gpu,utilization.gpu,fan.speed,power.draw,memory.used,memory.total',
+         '--format=csv,noheader,nounits',
+         '--id=0'],
+        timeout=2, text=True
+    ).strip()
+    parts = [p.strip() for p in out.split(',')]
+
+    def _num(s, cast=int):
+        # nvidia-smi bisa return "[N/A]" (misal fan di laptop)
+        try:
+            return cast(float(s))
+        except ValueError:
+            return 0
+
+    return {
+        "temperature": _num(parts[0]),
+        "load":        _num(parts[1]),
+        "fan":         _num(parts[2]),
+        "power":       _num(parts[3]),
+        "mem_used":    _num(parts[4]),
+        "mem_total":   _num(parts[5]),
+    }
+
+
+def _collect_gpu_amd() -> dict:
+    """Baca stats dGPU AMD via sysfs amdgpu."""
+    import glob
+    stats = {"temperature": 0, "load": 0, "fan": 0, "power": 0,
+             "mem_used": 0, "mem_total": 0}
+
+    gpu = _find_amd_dgpu()
+    if not gpu:
+        return stats
+
+    stats["load"]      = _read_sysfs_int(os.path.join(gpu, 'gpu_busy_percent'))
+    stats["mem_used"]  = _read_sysfs_int(os.path.join(gpu, 'mem_info_vram_used'))  // (1024 * 1024)
+    stats["mem_total"] = _read_sysfs_int(os.path.join(gpu, 'mem_info_vram_total')) // (1024 * 1024)
+
+    hwmons = glob.glob(os.path.join(gpu, 'hwmon', 'hwmon*'))
+    if hwmons:
+        hw = hwmons[0]
+
+        # Temp: prefer sensor berlabel 'edge', fallback temp1_input
+        temp_path = os.path.join(hw, 'temp1_input')
+        for lbl in glob.glob(os.path.join(hw, 'temp*_label')):
+            try:
+                with open(lbl) as f:
+                    if f.read().strip() == 'edge':
+                        temp_path = lbl.replace('_label', '_input')
+                        break
+            except Exception:
+                pass
+        stats["temperature"] = _read_sysfs_int(temp_path) // 1000  # milidegree → °C
+
+        # Fan RPM (0 saat zero-RPM mode, normal)
+        stats["fan"] = _read_sysfs_int(os.path.join(hw, 'fan1_input'))
+
+        # Power (µW → W); RDNA3/4 pakai power1_input, lama pakai power1_average
+        for pfile in ('power1_input', 'power1_average'):
+            p = _read_sysfs_int(os.path.join(hw, pfile))
+            if p > 0:
+                stats["power"] = p // 1_000_000
+                break
+
+    return stats
+
+
+def _collect_gpu_stats() -> dict:
+    """Deteksi backend lalu ambil stats GPU. Aman: return nol jika gagal."""
+    try:
+        backend = _detect_gpu_backend()
+        if backend == 'nvidia':
+            return _collect_gpu_nvidia()
+        if backend == 'amd':
+            return _collect_gpu_amd()
+    except Exception:
+        pass
+    return {"temperature": 0, "load": 0, "fan": 0, "power": 0,
+            "mem_used": 0, "mem_total": 0}
 
 VENDOR_ID  = 0x0b05   # ASUSTek Computer, Inc.
 PRODUCT_ID = 0x1c76   # ROG RYUO IV Standard
@@ -167,10 +342,15 @@ class RyujinIV:
         self.dev = self._connect()
         self._seq = 1
 
-    def _connect(self):
+    def _connect(self, retry_forever: bool = True, retry_interval: float = 5.0):
+        # Saat boot, cooler bisa saja belum ter-enumerate. Tunggu sampai muncul.
         dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
-        if dev is None:
-            raise RuntimeError("ROG Ryujin IV tidak ditemukan (0b05:1c76). Cek koneksi USB.")
+        while dev is None:
+            if not retry_forever or _shutdown:
+                raise RuntimeError("ROG Ryujin IV tidak ditemukan (0b05:1c76). Cek koneksi USB.")
+            print(f"  [wait] Device 0b05:1c76 belum terdeteksi, retry {retry_interval:.0f}s...")
+            time.sleep(retry_interval)
+            dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
 
         if dev.bus != USB_BUS or dev.address != USB_DEV:
             print(f"  [warn] Device di Bus {dev.bus:03d} Dev {dev.address:03d}, "
@@ -355,16 +535,30 @@ class RyujinIV:
         print(f"Done! '{filename}' sekarang tampil di LCD.")
 
     def run_stats_loop(self, interval: float = 1.0):
-        """Loop utama untuk kirim stats tiap `interval` detik."""
+        """Loop utama untuk kirim stats tiap `interval` detik.
+        Tahan terhadap USB error (auto-reconnect) dan berhenti rapi
+        saat menerima SIGTERM (systemd stop) atau Ctrl+C.
+        """
         import psutil
-        print("Starting stats loop. Ctrl+C to stop.")
+        print("Starting stats loop. Ctrl+C / SIGTERM to stop.")
         try:
-            while True:
-                stats = self._collect_stats()
-                self.send_stats(stats)
+            while not _shutdown:
+                try:
+                    stats = self._collect_stats()
+                    self.send_stats(stats)
+                except usb.core.USBError as e:
+                    # Device sempat hilang (misal setelah ADB restart / suspend)
+                    print(f"  [warn] USB error di loop: {e} — mencoba reconnect...")
+                    try:
+                        self.dev = self._connect()
+                    except Exception as e2:
+                        print(f"  [warn] Reconnect gagal: {e2} — retry nanti")
+                        time.sleep(5)
+                        continue
                 time.sleep(interval)
         except KeyboardInterrupt:
-            print("\nStopped.")
+            pass
+        print("\nStopped.")
 
     @staticmethod
     def _collect_stats() -> dict:
@@ -387,26 +581,14 @@ class RyujinIV:
         except Exception:
             pass
 
-        # GPU — nvidia-smi, ambil GPU 0 (RTX 5080, primary display)
-        gpu_temp = gpu_load = gpu_fan = gpu_power = 0
-        gpu_mem_used = gpu_mem_total = 0
-        try:
-            out = subprocess.check_output(
-                ['nvidia-smi',
-                '--query-gpu=temperature.gpu,utilization.gpu,fan.speed,power.draw,memory.used,memory.total',
-                '--format=csv,noheader,nounits',
-                '--id=0'],
-                timeout=2, text=True
-            ).strip()
-            parts = [p.strip() for p in out.split(',')]
-            gpu_temp      = int(parts[0])
-            gpu_load      = int(parts[1])
-            gpu_fan       = int(parts[2])
-            gpu_power     = int(float(parts[3]))
-            gpu_mem_used  = int(parts[4])
-            gpu_mem_total = int(parts[5])
-        except Exception:
-            pass
+        # GPU — auto-detect NVIDIA (nvidia-smi) atau AMD (sysfs amdgpu)
+        g = _collect_gpu_stats()
+        gpu_temp      = g["temperature"]
+        gpu_load      = g["load"]
+        gpu_fan       = g["fan"]
+        gpu_power     = g["power"]
+        gpu_mem_used  = g["mem_used"]
+        gpu_mem_total = g["mem_total"]
 
         # RAM speed dari spd5118 (DDR5) — ambil rata-rata yang non-zero
         mem_temp = 0
@@ -452,7 +634,7 @@ class RyujinIV:
                 "usage":              int(cpu),
             },
             "gpu": {
-                "hasDedicated": True,
+                "hasDedicated": gpu_mem_total > 0 or gpu_load > 0 or gpu_temp > 0,
                 "load":         gpu_load,
                 "temperature":  gpu_temp,
                 "fan":          gpu_fan,
@@ -464,19 +646,24 @@ class RyujinIV:
         }
 
 
-# ── CLI usage ──────────────────────────────────────────────────────────────
+# ── CLI / service usage ─────────────────────────────────────────────────────
 if __name__ == "__main__":
-    import sys, threading
+    import sys
 
     cooler = RyujinIV()
 
-    if len(sys.argv) > 1:
-        arg = sys.argv[1]
-        # Set display dulu
-        if os.path.isfile(arg):
-            cooler.set_display_video(arg)
-        else:
-            cooler.set_active_media(arg)
+    # Prioritas: argumen CLI > env var ROG_DEFAULT_MEDIA (dipakai oleh systemd)
+    arg = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("ROG_DEFAULT_MEDIA")
+
+    if arg:
+        try:
+            if os.path.isfile(arg):
+                cooler.set_display_video(arg)
+            else:
+                cooler.set_active_media(arg)
+        except Exception as e:
+            # Gagal set media jangan bikin service mati — stats loop tetap jalan
+            print(f"  [warn] Gagal set media '{arg}': {e}")
 
     # Stats loop tetap jalan (ini yang jaga display tidak reset)
     cooler.run_stats_loop()
