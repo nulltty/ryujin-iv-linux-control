@@ -342,6 +342,51 @@ class RyujinIV:
         self.dev = self._connect()
         self._seq = 1
 
+    @staticmethod
+    def _prepare_and_claim(dev, attempts: int = 5, delay: float = 1.0):
+        """
+        Detach kernel driver (usbhid) dari interface 0 lalu claim.
+        Retry beberapa kali karena usbhid bisa rebind di sela detach→claim.
+        EBUSY biasanya berarti proses lain memegang interface (misal
+        service systemd yang masih jalan, atau instance script lain).
+        """
+        last_err = None
+        for attempt in range(1, attempts + 1):
+            # Detach usbhid dari interface 0 (jangan sentuh interface 1 / ADB)
+            try:
+                if dev.is_kernel_driver_active(HID_IFACE):
+                    dev.detach_kernel_driver(HID_IFACE)
+            except usb.core.USBError as e:
+                print(f"  [warn] detach_kernel_driver gagal: {e} "
+                      f"(butuh root / udev rule?)")
+
+            # Jangan reset() — memutus ADB dan mengubah address device
+            try:
+                dev.set_configuration()
+            except usb.core.USBError:
+                pass  # sudah ter-set atau dipegang proses lain
+
+            try:
+                usb.util.claim_interface(dev, HID_IFACE)
+                return
+            except usb.core.USBError as e:
+                last_err = e
+                if e.errno == 16:  # EBUSY
+                    print(f"  [warn] Interface {HID_IFACE} busy "
+                          f"(attempt {attempt}/{attempts}). Kemungkinan ada "
+                          f"instance lain yang jalan — cek: "
+                          f"systemctl status rog-cooler")
+                    time.sleep(delay)
+                    continue
+                raise
+
+        raise RuntimeError(
+            f"Gagal claim interface {HID_IFACE} setelah {attempts}x percobaan: "
+            f"{last_err}. Hentikan proses lain dulu "
+            f"(sudo systemctl stop rog-cooler) atau cek dengan: "
+            f"sudo lsof /dev/bus/usb/{dev.bus:03d}/{dev.address:03d}"
+        )
+
     def _connect(self, retry_forever: bool = True, retry_interval: float = 5.0):
         # Saat boot, cooler bisa saja belum ter-enumerate. Tunggu sampai muncul.
         dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
@@ -356,22 +401,7 @@ class RyujinIV:
             print(f"  [warn] Device di Bus {dev.bus:03d} Dev {dev.address:03d}, "
                   f"bukan Bus {USB_BUS:03d} Dev {USB_DEV:03d} — lanjut saja")
 
-        # Hanya detach interface 0 (HID stats) — jangan sentuh interface 1 (ADB)
-        # agar ADB daemon tidak putus
-        try:
-            if dev.is_kernel_driver_active(HID_IFACE):
-                dev.detach_kernel_driver(HID_IFACE)
-        except usb.core.USBError:
-            pass
-
-        # Jangan reset() — reset memutus ADB dan membuat device address berubah
-        # set_configuration tanpa reset sudah cukup
-        try:
-            dev.set_configuration()
-        except usb.core.USBError:
-            pass  # sudah ter-set, abaikan
-
-        usb.util.claim_interface(dev, HID_IFACE)
+        self._prepare_and_claim(dev)
         print(f"Connected: {dev.manufacturer} {dev.product}")
         return dev
 
@@ -381,6 +411,21 @@ class RyujinIV:
         except usb.core.USBError:
             pass
 
+    def set_brightness(self, value: int = 255):
+        """
+        Set brightness LCD cooler via ADB (0-255).
+        Path sysfs backlight ini spesifik firmware Ryuo/Ryujin IV.
+        """
+        value = max(0, min(255, int(value)))
+        result = subprocess.run(
+            ["adb", "shell",
+             f"echo {value} > /sys/devices/platform/backlight/backlight/backlight/brightness"],
+            capture_output=True, text=True, timeout=10
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Set brightness gagal: {result.stderr.strip() or result.stdout.strip()}")
+        print(f"  [info] Brightness diset ke {value}")
+
     def _reconnect_if_needed(self):
         """Re-find device jika handle sudah tidak valid (address berubah setelah ADB)."""
         try:
@@ -389,16 +434,7 @@ class RyujinIV:
             dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
             if dev is None:
                 raise RuntimeError("Device tidak ditemukan saat reconnect.")
-            try:
-                if dev.is_kernel_driver_active(HID_IFACE):
-                    dev.detach_kernel_driver(HID_IFACE)
-            except usb.core.USBError:
-                pass
-            try:
-                dev.set_configuration()
-            except usb.core.USBError:
-                pass
-            usb.util.claim_interface(dev, HID_IFACE)
+            self._prepare_and_claim(dev)
             self.dev = dev
 
     def _post(self, verb_name: str, body: dict, type_byte: int = 0x00,
@@ -656,14 +692,38 @@ if __name__ == "__main__":
     arg = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("ROG_DEFAULT_MEDIA")
 
     if arg:
-        try:
-            if os.path.isfile(arg):
-                cooler.set_display_video(arg)
-            else:
-                cooler.set_active_media(arg)
-        except Exception as e:
-            # Gagal set media jangan bikin service mati — stats loop tetap jalan
-            print(f"  [warn] Gagal set media '{arg}': {e}")
+        # Retry beberapa kali — di awal boot, perintah pertama ke cooler
+        # kadang belum diterima (firmware masih init). Tanpa media aktif,
+        # layar cuma hitam.
+        for attempt in range(1, 4):
+            try:
+                if os.path.isfile(arg):
+                    cooler.set_display_video(arg)
+                else:
+                    cooler.set_active_media(arg)
+                print(f"  [info] Media aktif: {arg}")
+                break
+            except Exception as e:
+                print(f"  [warn] Gagal set media '{arg}' "
+                      f"(attempt {attempt}/3): {e}")
+                time.sleep(3)
+        else:
+            # Gagal semua — stats loop tetap jalan supaya service tidak mati
+            print(f"  [warn] Menyerah set media '{arg}', lanjut stats loop")
+
+    # Brightness LCD via ADB (default 255 = maksimal). Set ROG_BRIGHTNESS=0
+    # untuk skip. ADB butuh waktu detect device saat boot → retry.
+    brightness = int(os.environ.get("ROG_BRIGHTNESS", "255"))
+    if brightness > 0:
+        for attempt in range(1, 4):
+            try:
+                cooler.set_brightness(brightness)
+                break
+            except Exception as e:
+                print(f"  [warn] Set brightness gagal (attempt {attempt}/3): {e}")
+                time.sleep(3)
+        else:
+            print("  [warn] Menyerah set brightness, lanjut stats loop")
 
     # Stats loop tetap jalan (ini yang jaga display tidak reset)
     cooler.run_stats_loop()

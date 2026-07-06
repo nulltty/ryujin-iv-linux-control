@@ -13,10 +13,13 @@ RestartSec=5
 # Output langsung ke journal tanpa buffering
 Environment=PYTHONUNBUFFERED=1
 
-# Opsional: video default yang ditampilkan saat boot.
-# Bisa path file MP4 di PC (akan di-push) atau nama file yang sudah ada di cooler.
-# Uncomment dan sesuaikan:
-#Environment=ROG_DEFAULT_MEDIA=/opt/rog-cooler/media/boot.mp4
+# Video default yang ditampilkan saat boot.
+# Nama file yang sudah ada di cooler (set_active_media), atau path MP4
+# lokal di PC (akan di-push via ADB dulu).
+Environment=ROG_DEFAULT_MEDIA=RYUO_IV_HW_Info_03.mp4
+
+# Brightness LCD (0-255) via ADB saat boot. 0 = skip.
+Environment=ROG_BRIGHTNESS=255
 
 # Jalan sebagai root untuk akses raw USB (detach kernel driver perlu privilege).
 # Kalau mau non-root, pakai udev rule 99-rog-cooler.rules + user di group plugdev,
