@@ -15,6 +15,27 @@ Linux controller untuk **ASUS ROG Ryujin IV** (dan RYUO IV) — kirim stats sist
 
 ---
 
+## Desktop App
+
+```bash
+./install.sh               # pasang, tanpa sudo
+./install.sh --autostart   # pasang + jalan otomatis saat login
+./install.sh --uninstall
+```
+
+Butuh `pyside6`, `python-psutil`, `android-tools`, dan `ffmpeg` (`pyusb` diambil otomatis).
+
+- Galeri media di cooler; tambah video/gambar lewat tombol atau drag & drop
+- Pilih isi 6 slot informasi, warna teks, dan brightness
+- Ambil gambar layar LCD yang sebenarnya
+- Pilih GPU mana yang ditampilkan jika ada lebih dari satu
+- Zona waktu jam LCD otomatis mengikuti PC
+- Berjalan di system tray, tersambung ulang otomatis
+
+Jangan jalankan CLI (`rog.py`) bersamaan dengan app — hanya satu proses yang bisa memegang cooler.
+
+---
+
 ## Hardware yang Diuji
 
 | Komponen | Detail |
@@ -91,26 +112,7 @@ ls -la /dev/bus/usb/$(lsusb | grep "0b05:1c76" | awk '{print $2}' | tr -d :)/$(l
 
 ---
 
-## Cek USB Bus/Device ID
-
-```bash
-lsusb | grep "0b05:1c76"
-# Contoh output:
-# Bus 001 Device 006: ID 0b05:1c76 ASUSTek Computer, Inc. ROG RYUO IV Standard
-```
-
-Sesuaikan konstanta di `rog.py` jika berbeda:
-
-```python
-USB_BUS = 1   # angka setelah "Bus"
-USB_DEV = 6   # angka setelah "Device"
-```
-
-> **Catatan:** `USB_DEV` bisa berubah setiap reboot atau re-plug. Script tetap berjalan karena deteksi utama pakai VID:PID — nilai ini hanya untuk warning jika device ada di posisi berbeda.
-
----
-
-## Penggunaan
+## Penggunaan CLI
 
 ### Kirim stats + jaga display tetap aktif
 
@@ -137,7 +139,7 @@ Script otomatis:
 python rog.py nama_file.mp4
 
 # Built-in files bawaan cooler
-python rog.py pcMediaPreset/RYUO_IV_HW_Info_01.mp4
+python rog.py RYUO_IV_HW_Info_01.mp4
 ```
 
 ---
@@ -168,35 +170,13 @@ ffmpeg -i input.mp4 \
 
 ## Konfigurasi Stats
 
-Edit fungsi `_collect_stats()` di `rog.py` untuk menyesuaikan hardware:
+Semua dibaca otomatis, tanpa root:
 
-### CPU Temperature (AMD)
-Menggunakan `k10temp` — sudah otomatis untuk Ryzen.  
-Untuk Intel, ganti ke:
-```python
-for s in psutil.sensors_temperatures().get('coretemp', []):
-    if 'Package' in s.label:
-        cpu_temp = int(s.current)
-        break
-```
-
-### GPU Temperature (NVIDIA)
-Menggunakan `nvidia-smi --id=0` (GPU pertama).  
-Untuk multi-GPU, ganti `--id=0` ke index GPU yang diinginkan.
-
-### GPU Temperature (AMD)
-Ganti bagian nvidia-smi dengan:
-```python
-for s in psutil.sensors_temperatures().get('amdgpu', []):
-    gpu_temp = int(s.current)
-    break
-```
-
-### RAM Speed
-Hardcode di `_collect_stats()`:
-```python
-"speed": 6000,  # sesuaikan dengan spec RAM kamu
-```
+- **CPU**: `k10temp` (AMD) atau `coretemp` (Intel)
+- **GPU**: `nvidia-smi` atau sysfs `amdgpu`. Pilih di tab Tampilan LCD, atau untuk CLI: `ROG_GPU=amd`
+- **Kecepatan RAM**: kecepatan aktual dari data DMI (udev)
+- **Motherboard**: sensor board jika driver Super I/O-nya aktif (`nct6775`, `nct6687`, `it87`, `asus_ec`);
+  jika tidak, suhu chipset AMD (`prom21_xhci`) sebagai pengganti
 
 ---
 
@@ -227,18 +207,26 @@ adb devices
 ## Struktur Protokol
 
 ```
-HID packet (1024 bytes):
-[0x5a] [type] [len%256] VERB target version\r\n
-                        SeqNumber=N\r\n
-                        Date=timestamp_ms\r\n
-                        ContentType=json\r\n
-                        ContentLength=N\r\n
-                        \r\n
-                        {json_body}\x00[0x5a][padding...]
+HID packet (kelipatan 1024 bytes, padding \x00):
+[0x5a] [panjang: 2 byte BE] VERB target version\r\n
+                            SeqNumber=N\r\n
+                            Date=timestamp_ms\r\n
+                            ContentType=json\r\n
+                            ContentLength=N\r\n
+                            \r\n
+                            {json_body} [checksum] [0x5a]
 
-type: 0x03 = STATE (stats)
-      0x02 = POST waterBlockScreenId
-      0x00 = POST transport/transported
+panjang  = seluruh frame, dari 0x5a pembuka sampai 0x5a penutup
+checksum = (jumlah byte panjang + isi) mod 256
+ACK      = "1 200" dengan AckNumber = SeqNumber + 1
+           (POST transported tidak pernah di-ACK)
+
+Media     : kirim nama file saja. Firmware menambahkan foldernya sendiri;
+            prefix "pcMediaPreset/" membuat path dobel dan LCD hitam.
+Stats     : suhu motherboard dibaca dari motherboard.temperature, clock GPU dari
+            gpu.speed, clock RAM dari memory.speed.
+Overlay   : sysinfoDisplay = 6 slot berurutan (kiri atas, kiri bawah, kanan atas,
+            kanan tengah, kanan bawah, tengah). "" mengosongkan slot.
 ```
 
 ---

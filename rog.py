@@ -6,349 +6,419 @@ Kirim stats + ganti display image
 
 import usb.core
 import usb.util
+import functools
+import glob
 import json
-import time
 import os
+import re
+import time
+import shlex
+import shutil
 import signal
 import subprocess
+import tempfile
 
-# Flag untuk graceful shutdown (systemd kirim SIGTERM saat stop/reboot)
+# Flag untuk graceful shutdown saat SIGTERM
 _shutdown = False
 
 def _handle_sigterm(signum, frame):
     global _shutdown
     _shutdown = True
 
-signal.signal(signal.SIGTERM, _handle_sigterm)
 
-
-# Cache path sysfs dGPU AMD supaya tidak scan ulang tiap detik
-_AMD_GPU_PATH = None
-
-def _find_amd_dgpu() -> str | None:
-    """
-    Cari dGPU AMD via sysfs: vendor 0x1002, pilih yang VRAM paling besar
-    (membedakan RX 9070 XT dari iGPU Raphael yang share RAM).
-    Return path ke .../cardN/device atau None.
-    """
-    global _AMD_GPU_PATH
-    if _AMD_GPU_PATH and os.path.exists(_AMD_GPU_PATH):
-        return _AMD_GPU_PATH
-
-    import glob
-    best, best_vram = None, -1
-    for dev in glob.glob('/sys/class/drm/card[0-9]*/device'):
-        try:
-            with open(os.path.join(dev, 'vendor')) as f:
-                if f.read().strip() != '0x1002':
-                    continue
-            if not os.path.exists(os.path.join(dev, 'gpu_busy_percent')):
-                continue
-            vram_path = os.path.join(dev, 'mem_info_vram_total')
-            vram = 0
-            if os.path.exists(vram_path):
-                with open(vram_path) as f:
-                    vram = int(f.read().strip())
-            if vram > best_vram:
-                best, best_vram = dev, vram
-        except Exception:
-            continue
-
-    _AMD_GPU_PATH = best
-    return best
+def _read_sysfs(path: str) -> str:
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
 
 
 def _read_sysfs_int(path: str, default: int = 0) -> int:
     try:
-        with open(path) as f:
-            return int(f.read().strip())
-    except Exception:
+        return int(_read_sysfs(path))
+    except ValueError:
         return default
 
 
-# Cache backend GPU yang terdeteksi: 'nvidia', 'amd', atau None
-_GPU_BACKEND = 'unset'
+# ── GPU ─────────────────────────────────────────────────────────────────────
+# 'auto' atau id dari list_gpus(). Awalan juga cocok: 'amd' = GPU AMD pertama.
+GPU_PREFERENCE = os.environ.get('ROG_GPU', 'auto')
 
-def _detect_gpu_backend() -> str | None:
-    """
-    Deteksi sekali GPU mana yang tersedia:
-    - 'nvidia' jika nvidia-smi ada dan bisa jalan (driver loaded)
-    - 'amd'    jika ada dGPU amdgpu di sysfs
-    Jika keduanya ada, NVIDIA diprioritaskan (biasanya jadi primary
-    di sistem hybrid) — ubah urutan cek jika mau sebaliknya.
-    """
-    global _GPU_BACKEND
-    if _GPU_BACKEND != 'unset':
-        return _GPU_BACKEND
+_gpus: list[dict] = []
+_gpus_scanned = float('-inf')
 
-    import shutil
-    backend = None
 
+def _amd_gpu_name(dev: str) -> str:
+    """Nama pemasaran dari database libdrm, mis. 'Radeon RX 9070 XT'."""
+    device   = _read_sysfs(f'{dev}/device').removeprefix('0x').upper()
+    revision = _read_sysfs(f'{dev}/revision').removeprefix('0x').upper()
+    for line in _read_sysfs('/usr/share/libdrm/amdgpu.ids').splitlines():
+        parts = [x.strip() for x in line.split(',', 2)]
+        if len(parts) == 3 and parts[0].upper() == device and parts[1].upper() == revision:
+            return parts[2].removeprefix('AMD ')
+    return f'AMD GPU {device}'
+
+
+def _scan_gpus() -> list[dict]:
+    gpus = []
     if shutil.which('nvidia-smi'):
         try:
-            subprocess.check_output(
-                ['nvidia-smi', '-L'], timeout=3,
-                text=True, stderr=subprocess.DEVNULL
-            )
-            backend = 'nvidia'
-        except Exception:
-            pass  # binary ada tapi driver tidak jalan → coba AMD
+            out = subprocess.check_output(
+                ['nvidia-smi', '--query-gpu=uuid,name', '--format=csv,noheader'],
+                timeout=5, text=True, stderr=subprocess.DEVNULL)
+            for line in out.splitlines():
+                uuid, _, name = line.partition(', ')
+                gpus.append({'id': f'nvidia:{uuid}', 'handle': uuid,
+                             'name': name.removeprefix('NVIDIA ')})
+        except (OSError, subprocess.SubprocessError):
+            pass  # binary ada tapi driver tidak jalan
 
-    if backend is None and _find_amd_dgpu():
-        backend = 'amd'
+    amd = []
+    for dev in glob.glob('/sys/class/drm/card[0-9]*/device'):
+        if (_read_sysfs(f'{dev}/vendor') == '0x1002'
+                and os.path.exists(f'{dev}/gpu_busy_percent')):
+            path = os.path.realpath(dev)   # alamat PCI stabil, nomor cardN tidak
+            amd.append({'id': f'amd:{os.path.basename(path)}', 'handle': path,
+                        'name': _amd_gpu_name(path)})
+    # VRAM terbesar dulu, supaya dGPU menang atas iGPU
+    amd.sort(key=lambda g: -_read_sysfs_int(f"{g['handle']}/mem_info_vram_total"))
+    return gpus + amd
 
-    _GPU_BACKEND = backend
-    print(f"  [info] GPU backend: {backend or 'tidak terdeteksi'}")
-    return backend
+
+def list_gpus() -> list[dict]:
+    """GPU yang bisa dibaca: [{'id', 'handle', 'name'}]; urutan = prioritas auto."""
+    global _gpus, _gpus_scanned
+    # Selama kosong, scan ulang berkala: driver bisa belum siap saat login
+    if not _gpus and time.monotonic() - _gpus_scanned > 30:
+        _gpus = _scan_gpus()
+        _gpus_scanned = time.monotonic()
+    return _gpus
 
 
-def _collect_gpu_nvidia() -> dict:
-    """Baca stats GPU NVIDIA via nvidia-smi (GPU 0)."""
+def active_gpu() -> dict | None:
+    gpus = list_gpus()
+    return next((g for g in gpus if g['id'].startswith(GPU_PREFERENCE)),
+                gpus[0] if gpus else None)
+
+
+GPU_FIELDS = ('temperature', 'load', 'fan', 'power', 'mem_used', 'mem_total', 'clock')
+
+
+def _collect_gpu_nvidia(uuid: str) -> dict:
     out = subprocess.check_output(
         ['nvidia-smi',
-         '--query-gpu=temperature.gpu,utilization.gpu,fan.speed,power.draw,memory.used,memory.total',
-         '--format=csv,noheader,nounits',
-         '--id=0'],
-        timeout=2, text=True
-    ).strip()
-    parts = [p.strip() for p in out.split(',')]
+         '--query-gpu=temperature.gpu,utilization.gpu,fan.speed,power.draw,'
+         'memory.used,memory.total,clocks.gr',
+         '--format=csv,noheader,nounits', f'--id={uuid}'],
+        timeout=2, text=True)
 
-    def _num(s, cast=int):
-        # nvidia-smi bisa return "[N/A]" (misal fan di laptop)
+    def _num(value: str) -> int:
         try:
-            return cast(float(s))
+            return int(float(value))
         except ValueError:
-            return 0
+            return 0   # "[N/A]", misal fan di laptop
 
+    return dict(zip(GPU_FIELDS, map(_num, out.split(','))))
+
+
+def _collect_gpu_amd(dev: str) -> dict:
+    hw = next(iter(glob.glob(f'{dev}/hwmon/hwmon*')), '')
+    temp = f'{hw}/temp1_input'
+    for label in glob.glob(f'{hw}/temp*_label'):
+        if _read_sysfs(label) == 'edge':
+            temp = label.replace('_label', '_input')
+    # RDNA3/4 pakai power1_input, yang lama power1_average
+    power = (_read_sysfs_int(f'{hw}/power1_input')
+             or _read_sysfs_int(f'{hw}/power1_average'))
     return {
-        "temperature": _num(parts[0]),
-        "load":        _num(parts[1]),
-        "fan":         _num(parts[2]),
-        "power":       _num(parts[3]),
-        "mem_used":    _num(parts[4]),
-        "mem_total":   _num(parts[5]),
+        'temperature': _read_sysfs_int(temp) // 1000,
+        'load':        _read_sysfs_int(f'{dev}/gpu_busy_percent'),
+        'fan':         _read_sysfs_int(f'{hw}/fan1_input'),
+        'power':       power // 1_000_000,
+        'mem_used':    _read_sysfs_int(f'{dev}/mem_info_vram_used') >> 20,
+        'mem_total':   _read_sysfs_int(f'{dev}/mem_info_vram_total') >> 20,
+        'clock':       _read_sysfs_int(f'{hw}/freq1_input') // 1_000_000,
     }
 
 
-def _collect_gpu_amd() -> dict:
-    """Baca stats dGPU AMD via sysfs amdgpu."""
-    import glob
-    stats = {"temperature": 0, "load": 0, "fan": 0, "power": 0,
-             "mem_used": 0, "mem_total": 0}
-
-    gpu = _find_amd_dgpu()
-    if not gpu:
-        return stats
-
-    stats["load"]      = _read_sysfs_int(os.path.join(gpu, 'gpu_busy_percent'))
-    stats["mem_used"]  = _read_sysfs_int(os.path.join(gpu, 'mem_info_vram_used'))  // (1024 * 1024)
-    stats["mem_total"] = _read_sysfs_int(os.path.join(gpu, 'mem_info_vram_total')) // (1024 * 1024)
-
-    hwmons = glob.glob(os.path.join(gpu, 'hwmon', 'hwmon*'))
-    if hwmons:
-        hw = hwmons[0]
-
-        # Temp: prefer sensor berlabel 'edge', fallback temp1_input
-        temp_path = os.path.join(hw, 'temp1_input')
-        for lbl in glob.glob(os.path.join(hw, 'temp*_label')):
-            try:
-                with open(lbl) as f:
-                    if f.read().strip() == 'edge':
-                        temp_path = lbl.replace('_label', '_input')
-                        break
-            except Exception:
-                pass
-        stats["temperature"] = _read_sysfs_int(temp_path) // 1000  # milidegree → °C
-
-        # Fan RPM (0 saat zero-RPM mode, normal)
-        stats["fan"] = _read_sysfs_int(os.path.join(hw, 'fan1_input'))
-
-        # Power (µW → W); RDNA3/4 pakai power1_input, lama pakai power1_average
-        for pfile in ('power1_input', 'power1_average'):
-            p = _read_sysfs_int(os.path.join(hw, pfile))
-            if p > 0:
-                stats["power"] = p // 1_000_000
-                break
-
-    return stats
-
-
 def _collect_gpu_stats() -> dict:
-    """Deteksi backend lalu ambil stats GPU. Aman: return nol jika gagal."""
+    """Stats GPU terpilih; nol semua jika tidak ada atau gagal dibaca."""
+    gpu = active_gpu()
     try:
-        backend = _detect_gpu_backend()
-        if backend == 'nvidia':
-            return _collect_gpu_nvidia()
-        if backend == 'amd':
-            return _collect_gpu_amd()
-    except Exception:
+        if gpu:
+            collect = (_collect_gpu_nvidia if gpu['id'].startswith('nvidia:')
+                       else _collect_gpu_amd)
+            return dict.fromkeys(GPU_FIELDS, 0) | collect(gpu['handle'])
+    except (OSError, subprocess.SubprocessError):
         pass
-    return {"temperature": 0, "load": 0, "fan": 0, "power": 0,
-            "mem_used": 0, "mem_total": 0}
+    return dict.fromkeys(GPU_FIELDS, 0)
+
+
+# ── RAM, motherboard, zona waktu ────────────────────────────────────────────
+
+@functools.cache   # hanya bisa berubah lewat BIOS, jadi cukup sekali per proses
+def ram_info() -> tuple[str, int]:
+    """(tipe, MT/s aktual) dari data DMI yang diekspor udev — tanpa root."""
+    try:
+        out = subprocess.check_output(
+            ['udevadm', 'info', '-q', 'property', '-p', '/sys/class/dmi/id'],
+            text=True, timeout=5, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return '', 0
+    speeds = re.findall(r'^MEMORY_DEVICE_\d+_CONFIGURED_SPEED_MTS=(\d+)', out, re.M)
+    kind = re.search(r'^MEMORY_DEVICE_\d+_TYPE=(DDR\w*|LPDDR\w*)', out, re.M)
+    return (kind[1] if kind else ''), max(map(int, speeds), default=0)
+
+
+def motherboard_temp(temps: dict) -> tuple[int, str]:
+    """
+    (suhu, sumber). Sensor board asli ada di chip Super I/O dan butuh driver
+    kernel (nct6775, nct6687, it87, asus_ec). Tanpa itu, pakai suhu chipset
+    AMD — juga ada di motherboard, tapi lebih panas dari sensor board.
+    """
+    for chip, sensors in temps.items():
+        if chip.startswith(('nct', 'it8', 'asus')):
+            for s in sensors:
+                if s.label in ('System', 'SYSTIN', 'Motherboard') and 0 < s.current < 120:
+                    return int(s.current), 'board'
+    chipset = [s.current for s in temps.get('prom21_xhci', []) if s.current > 0]
+    return (int(max(chipset)), 'chipset') if chipset else (0, '')
+
+
+def host_timezone() -> str:
+    """Zona waktu PC, mis. 'Asia/Makassar'; '' jika tidak diketahui."""
+    _, _, name = os.path.realpath('/etc/localtime').partition('/zoneinfo/')
+    return name if re.fullmatch(r'[A-Za-z0-9_+/-]+', name) else ''
+
 
 VENDOR_ID  = 0x0b05   # ASUSTek Computer, Inc.
 PRODUCT_ID = 0x1c76   # ROG RYUO IV Standard
-# lsusb: Bus 001 Device 006 — terhubung via ASMedia ASM1074 HS Hub (174c:2074)
-USB_BUS    = 1
-USB_DEV    = 6
 
 STATS_EP_OUT = 0x01   # stats + POST commands
 STATS_EP_IN  = 0x81   # ACK responses
 HID_IFACE    = 0      # interface untuk stats/commands
 PACKET_SIZE  = 1024
 
-# Built-in media files di cooler (ada di /sdcard/pcMediaPreset/)
-BUILTIN_MEDIA = [
-    "pcMediaPreset/RYUO_IV_HW_Info_01.mp4",
-    "pcMediaPreset/RYUO_IV_HW_Info_02.mp4",
-    "pcMediaPreset/RYUO_IV_HW_Info_03.mp4",
-    "pcMediaPreset/RYUO_IV_HW_Info_04.mp4",
-    "pcMediaPreset/RYUO_IV_HW_Info_05.mp4",
-]
+# Built-in media files di cooler (ada di /sdcard/pcMediaPreset/).
+# Kirim nama polos: firmware sendiri yang menambahkan foldernya. Dengan prefix
+# "pcMediaPreset/" path-nya jadi dobel dan LCD hitam.
+BUILTIN_MEDIA = [f"RYUO_IV_HW_Info_{i:02d}.mp4" for i in range(1, 6)]
 
-def _build_packet(type_byte: int, verb: str, body: dict) -> bytes:
-    json_str  = json.dumps(body, separators=(',', ':')).encode()
-    seq       = int(time.time() * 1000) % 100000
-    date_ms   = int(time.time() * 1000)
 
-    # ContentLength = len(json) tanpa +1, tapi tambah \x00 setelah json
-    # supaya closing Z tidak "memakan" karakter terakhir saat cooler parse
-    headers = (
+def _build_packet(verb: str, body: dict) -> tuple[bytes, int]:
+    """
+    Frame: 5a | panjang total (16-bit BE) | isi | checksum | 5a
+    Checksum = jumlah byte panjang + isi, mod 256.
+    Return (paket ter-padding, SeqNumber).
+    """
+    json_str = json.dumps(body, separators=(',', ':')).encode()
+    now_ms   = int(time.time() * 1000)
+    seq      = now_ms % 100000
+    content = (
         f"{verb}\r\n"
         f"SeqNumber={seq}\r\n"
-        f"Date={date_ms}\r\n"
+        f"Date={now_ms}\r\n"
         f"ContentType=json\r\n"
         f"ContentLength={len(json_str)}\r\n"
         f"\r\n"
-    ).encode()
+    ).encode() + json_str
 
-    content  = headers + json_str + b'\x00'   # null byte sebagai separator sebelum closing Z
-    len_byte = (len(content) + 1) % 256
-    prefix   = bytes([0x5a, type_byte, len_byte])
-    message  = prefix + content + b'\x5a'
-
-    padded_size = ((len(message) + 1023) // 1024) * 1024
-    return message.ljust(padded_size, b'\x00')
+    checked = (len(content) + 5).to_bytes(2, 'big') + content
+    message = b'\x5a' + checked + bytes([sum(checked) % 256]) + b'\x5a'
+    padded_size = -(-len(message) // PACKET_SIZE) * PACKET_SIZE
+    return message.ljust(padded_size, b'\x00'), seq
 
 
-def _read_response(dev, timeout_ms: int = 3000) -> dict | None:
-    """Read ACK / response dari cooler. Return None jika timeout atau error."""
-    try:
-        data = dev.read(STATS_EP_IN, PACKET_SIZE, timeout=timeout_ms)
-        text = bytes(data).decode('utf-8', errors='replace').rstrip('\x00')
-        sep = text.find('\r\n\r\n')
-        if sep > 0:
-            body = text[sep+4:].rstrip('Z\x00')
-            if body.startswith('{'):
-                return json.loads(body)
-    except usb.core.USBTimeoutError:
-        print("  [warn] No response from cooler (timeout) — continuing")
-    except usb.core.USBError as e:
-        print(f"  [warn] Read error: {e} — continuing")
-    return None
+def _parse_response(data: bytes) -> tuple[int, int, dict]:
+    """Return (status, AckNumber, body) dari frame balasan cooler."""
+    length = int.from_bytes(data[1:3], 'big')
+    head, _, body = data[3:length - 2].partition(b'\r\n\r\n')
+    first, *lines = head.decode('utf-8', errors='replace').split('\r\n')
+    fields = dict(l.split('=', 1) for l in lines if '=' in l)
+    return (int(first.split()[-1]), int(fields.get('AckNumber', -1)),
+            json.loads(body) if body.startswith(b'{') else {})
 
 
+MAX_BITRATE  = 5_000_000
+MAX_DURATION = 30.0
+IMAGE_EXTS   = ('.png', '.jpg', '.jpeg', '.webp', '.bmp')
+IMAGE_DURATION = 10
 
-def _convert_for_cooler(input_path: str) -> str:
-    """
-    Convert video ke format yang kompatibel dengan Rockchip player di cooler:
-    - 1920x960, H.264 High L5.0, 30fps, max 5Mbps, max 30 detik, no audio
-    Return path output (tmp file jika perlu convert, original jika sudah ok).
-    """
-    import shutil, tempfile
 
-    # Cek apakah ffprobe tersedia
-    if not shutil.which('ffprobe') or not shutil.which('ffmpeg'):
-        print("  [warn] ffmpeg/ffprobe tidak ditemukan, skip convert")
-        return input_path
+def _is_compatible(path: str) -> bool:
+    """True jika file sudah sesuai format player cooler (tidak perlu convert)."""
+    info = json.loads(subprocess.check_output(
+        ['ffprobe', '-v', 'error', '-show_streams', '-show_format',
+         '-of', 'json', path], text=True))
+    streams = info.get('streams', [])
+    video = next((s for s in streams if s.get('codec_type') == 'video'), None)
+    if video is None:
+        raise RuntimeError("File tidak berisi video")
 
-    # Cek format existing
-    try:
-        out = subprocess.check_output(
-            ['ffprobe', '-v', 'quiet', '-show_streams',
-             '-select_streams', 'v:0', input_path],
-            text=True, stderr=subprocess.STDOUT
-        )
-        width      = int(next((l.split('=')[1] for l in out.splitlines() if l.startswith('width=')), 0))
-        height     = int(next((l.split('=')[1] for l in out.splitlines() if l.startswith('height=')), 0))
-        fps_raw    = next((l.split('=')[1] for l in out.splitlines() if l.startswith('r_frame_rate=')), '0/1')
-        num, den   = map(int, fps_raw.split('/'))
-        fps        = num / den if den else 0
-        bitrate    = int(next((l.split('=')[1] for l in out.splitlines() if l.startswith('bit_rate=')), 0))
-        duration   = float(next((l.split('=')[1] for l in out.splitlines() if l.startswith('duration=')), 0))
-        codec      = next((l.split('=')[1] for l in out.splitlines() if l.startswith('codec_name=')), '')
-        profile    = next((l.split('=')[1] for l in out.splitlines() if l.startswith('profile=')), '')
-        level      = int(next((l.split('=')[1] for l in out.splitlines() if l.startswith('level=')), 0))
-        # Cek audio stream
-        has_audio  = 'codec_type=audio' in subprocess.check_output(
-            ['ffprobe', '-v', 'quiet', '-show_streams', input_path],
-            text=True, stderr=subprocess.STDOUT
-        )
-    except Exception as e:
-        print(f"  [warn] ffprobe error: {e}, skip convert")
-        return input_path
+    def _num(value) -> float:
+        # Kosong / "N/A" (mkv, webm) → inf, supaya selalu di-convert
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return float('inf')
 
-    MAX_BITRATE  = 5_000_000
-    MAX_DURATION = 30.0
-
-    needs_convert = any([
-        width != 1920 or height != 960,
-        fps != 30.0,
-        bitrate > MAX_BITRATE,
-        duration > MAX_DURATION,
-        codec != 'h264',
-        profile.lower() != 'high',
-        level != 50,
-        has_audio,
+    fmt = info.get('format', {})
+    return all([
+        path.lower().endswith('.mp4'),
+        len(streams) == 1,
+        video.get('width') == 1920 and video.get('height') == 960,
+        video.get('codec_name') == 'h264',
+        video.get('profile') == 'High',
+        video.get('level') == 50,
+        video.get('pix_fmt') == 'yuv420p',
+        video.get('r_frame_rate') == '30/1',
+        _num(video.get('bit_rate')) <= MAX_BITRATE,
+        _num(video.get('duration', fmt.get('duration'))) <= MAX_DURATION,
     ])
 
-    if not needs_convert:
-        print(f"  [info] Format OK ({width}x{height} {fps:.0f}fps {bitrate//1000}kbps {duration:.1f}s), skip convert")
-        return input_path
 
-    print(f"  [info] Converting: {width}x{height} {fps:.0f}fps {bitrate//1000}kbps {duration:.1f}s")
-    print(f"         → 1920x960 30fps max5Mbps max{MAX_DURATION:.0f}s H.264 High L5.0")
+def convert_for_cooler(input_path: str, fit: str = 'contain') -> str:
+    """
+    Convert video/gambar ke format player Rockchip di cooler:
+    1920x960, H.264 High L5.0, 30fps, max 5Mbps, max 30 detik, no audio.
 
-    tmp = tempfile.NamedTemporaryFile(suffix='.mp4', delete=False)
-    tmp.close()
+    fit: 'contain' (bar hitam) atau 'cover' (isi penuh, tepi terpotong).
+    Return path tmp file, atau input_path jika sudah kompatibel.
+    Raise RuntimeError jika gagal — file yang tidak kompatibel membuat LCD hitam.
+    """
+    if not shutil.which('ffprobe') or not shutil.which('ffmpeg'):
+        raise RuntimeError("ffmpeg/ffprobe tidak ditemukan")
 
-    cmd = [
-        'ffmpeg', '-y', '-i', input_path,
-        '-vf', 'scale=1920:960:force_original_aspect_ratio=decrease,'
-               'pad=1920:960:(ow-iw)/2:(oh-ih)/2',
+    is_image = input_path.lower().endswith(IMAGE_EXTS)
+    try:
+        if not is_image and _is_compatible(input_path):
+            print("  [info] Format OK, skip convert")
+            return input_path
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"File tidak bisa dibaca: {input_path}") from e
+
+    if fit == 'cover':
+        vf = ('scale=1920:960:force_original_aspect_ratio=increase,'
+              'crop=1920:960,setsar=1')
+    else:
+        vf = ('scale=1920:960:force_original_aspect_ratio=decrease,'
+              'pad=1920:960:(ow-iw)/2:(oh-ih)/2,setsar=1')
+
+    print("  [info] Converting → 1920x960 30fps H.264 High L5.0")
+    fd, tmp = tempfile.mkstemp(suffix='.mp4', prefix='rog-cooler-')
+    os.close(fd)
+    cmd = ['ffmpeg', '-nostdin', '-y']
+    if is_image:
+        cmd += ['-loop', '1', '-t', str(IMAGE_DURATION)]
+    cmd += [
+        '-i', input_path, '-map', '0:v:0', '-vf', vf,
         '-c:v', 'libx264', '-profile:v', 'high', '-level:v', '5.0',
-        '-r', '30',
-        '-b:v', '4M', '-maxrate', '5M', '-bufsize', '8M',
-        '-t', str(min(duration, MAX_DURATION)),
-        '-pix_fmt', 'yuv420p',
-        '-an',
-        '-movflags', '+faststart',
-        tmp.name
+        '-r', '30', '-b:v', '4M', '-maxrate', '5M', '-bufsize', '8M',
+        '-t', str(MAX_DURATION), '-pix_fmt', 'yuv420p', '-an',
+        '-movflags', '+faststart', tmp,
     ]
-
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"  [warn] ffmpeg error: {result.stderr[-200:]}")
-        return input_path
+        os.unlink(tmp)
+        raise RuntimeError(f"ffmpeg gagal: {result.stderr[-300:].strip()}")
+    return tmp
 
-    orig_size    = os.path.getsize(input_path)
-    convert_size = os.path.getsize(tmp.name)
-    print(f"  [info] Convert done: {orig_size//1024}KB → {convert_size//1024}KB")
-    return tmp.name
+
+def cooler_filename(path: str) -> str:
+    """Nama file aman untuk disimpan di cooler, selalu berakhiran .mp4."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    safe = ''.join(c if c.isascii() and (c.isalnum() or c in '._-') else '_' for c in stem)
+    name = (safe.strip('._') or 'video')[:80] + '.mp4'
+    # Nama preset selalu dimenangkan file preset, jadi upload harus beda nama
+    return f"custom_{name}" if name in BUILTIN_MEDIA else name
+
+
+# ── ADB ─────────────────────────────────────────────────────────────────────
+MEDIA_DIR  = "/sdcard/pcMedia"
+PRESET_DIR = "/sdcard/pcMediaPreset"
+BACKLIGHT  = "/sys/devices/platform/backlight/backlight/backlight/brightness"
+
+
+def adb(serial: str, *args: str, timeout: float = 15) -> str:
+    """
+    Jalankan adb khusus ke cooler. Selalu pakai -s supaya HP/emulator Android
+    lain yang sedang terhubung tidak ikut tersentuh.
+    """
+    try:
+        r = subprocess.run(["adb", "-s", serial, *args],
+                           capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        raise RuntimeError("adb tidak ditemukan (install android-tools)") from None
+    except subprocess.TimeoutExpired:
+        raise RuntimeError("ADB timeout") from None
+    if r.returncode != 0:
+        raise RuntimeError(f"ADB gagal: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout
+
+
+def list_media(serial: str) -> list[str]:
+    """Daftar nama media di cooler: milik user (terbaru dulu), lalu bawaan."""
+    out = adb(serial, "shell", f"ls -t {MEDIA_DIR}")
+    # Nama yang sama dengan preset selalu diputar dari folder preset
+    own = [n for n in out.splitlines() if n.endswith('.mp4') and n not in BUILTIN_MEDIA]
+    return own + BUILTIN_MEDIA
+
+
+def media_device_path(name: str) -> str:
+    return f"{PRESET_DIR if name in BUILTIN_MEDIA else MEDIA_DIR}/{name}"
+
+
+def delete_media(serial: str, name: str):
+    if '/' in name or name in BUILTIN_MEDIA:
+        raise ValueError("Media bawaan tidak boleh dihapus")
+    adb(serial, "shell", f"rm -- {shlex.quote(media_device_path(name))}")
+
+
+def sync_timezone(serial: str):
+    """Samakan zona waktu cooler dengan PC supaya jam di LCD benar."""
+    if (tz := host_timezone()) and adb(
+            serial, "shell", "getprop persist.sys.timezone").strip() != tz:
+        adb(serial, "shell", f"cmd alarm set-timezone {tz}")
+
+
+def get_brightness(serial: str) -> int:
+    return int(adb(serial, "shell", f"cat {BACKLIGHT}").strip())
+
+
+# ── Tampilan LCD ────────────────────────────────────────────────────────────
+SYSINFO_ITEMS = [
+    "CPU Temperature",
+    "GPU Temperature",
+    "CPU Usage",
+    "Motherboard Temperature",
+    "GPU Usage",
+    "Date&Time",
+    "CPU Speed Average",
+    "GPU Speed",
+    "Memory Utilization",
+    "Memory Frequency",
+]
+DEFAULT_DISPLAY = {
+    "titleColor":   "#E5252B",
+    "contentColor": "#FFFFFF",
+    "sysinfo":      SYSINFO_ITEMS[:6],
+}
 
 
 class RyujinIV:
-    def __init__(self):
-        self.dev = self._connect()
-        self._seq = 1
+    def __init__(self, wait: bool = True):
+        """wait=False: langsung raise jika device tidak ada (dipakai GUI)."""
+        self.display = dict(DEFAULT_DISPLAY)
+        self.dev = self._connect(retry_forever=wait)
+        self.serial = self.dev.serial_number
 
     @staticmethod
     def _prepare_and_claim(dev, attempts: int = 5, delay: float = 1.0):
         """
         Detach kernel driver (usbhid) dari interface 0 lalu claim.
         Retry beberapa kali karena usbhid bisa rebind di sela detach→claim.
-        EBUSY biasanya berarti proses lain memegang interface (misal
-        service systemd yang masih jalan, atau instance script lain).
+        EBUSY biasanya berarti proses lain memegang interface.
         """
         last_err = None
         for attempt in range(1, attempts + 1):
@@ -373,17 +443,14 @@ class RyujinIV:
                 last_err = e
                 if e.errno == 16:  # EBUSY
                     print(f"  [warn] Interface {HID_IFACE} busy "
-                          f"(attempt {attempt}/{attempts}). Kemungkinan ada "
-                          f"instance lain yang jalan — cek: "
-                          f"systemctl status rog-cooler")
+                          f"(attempt {attempt}/{attempts})")
                     time.sleep(delay)
                     continue
                 raise
 
         raise RuntimeError(
             f"Gagal claim interface {HID_IFACE} setelah {attempts}x percobaan: "
-            f"{last_err}. Hentikan proses lain dulu "
-            f"(sudo systemctl stop rog-cooler) atau cek dengan: "
+            f"{last_err}. Tutup app/instance lain dulu, atau cek dengan: "
             f"sudo lsof /dev/bus/usb/{dev.bus:03d}/{dev.address:03d}"
         )
 
@@ -397,10 +464,6 @@ class RyujinIV:
             time.sleep(retry_interval)
             dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
 
-        if dev.bus != USB_BUS or dev.address != USB_DEV:
-            print(f"  [warn] Device di Bus {dev.bus:03d} Dev {dev.address:03d}, "
-                  f"bukan Bus {USB_BUS:03d} Dev {USB_DEV:03d} — lanjut saja")
-
         self._prepare_and_claim(dev)
         print(f"Connected: {dev.manufacturer} {dev.product}")
         return dev
@@ -410,6 +473,7 @@ class RyujinIV:
             usb.util.release_interface(self.dev, HID_IFACE)
         except usb.core.USBError:
             pass
+        usb.util.dispose_resources(self.dev)
 
     def set_brightness(self, value: int = 255):
         """
@@ -417,13 +481,7 @@ class RyujinIV:
         Path sysfs backlight ini spesifik firmware Ryuo/Ryujin IV.
         """
         value = max(0, min(255, int(value)))
-        result = subprocess.run(
-            ["adb", "shell",
-             f"echo {value} > /sys/devices/platform/backlight/backlight/backlight/brightness"],
-            capture_output=True, text=True, timeout=10
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"Set brightness gagal: {result.stderr.strip() or result.stdout.strip()}")
+        adb(self.serial, "shell", f"echo {value} > {BACKLIGHT}")
         print(f"  [info] Brightness diset ke {value}")
 
     def _reconnect_if_needed(self):
@@ -431,31 +489,75 @@ class RyujinIV:
         try:
             self.dev.ctrl_transfer(0x80, 0x00, 0, 0, 18, timeout=200)
         except usb.core.USBError:
+            # Lepas handle lama dulu; kalau tidak, claim baru kena EBUSY
+            # oleh handle milik kita sendiri.
+            self.close()
             dev = usb.core.find(idVendor=VENDOR_ID, idProduct=PRODUCT_ID)
             if dev is None:
                 raise RuntimeError("Device tidak ditemukan saat reconnect.")
             self._prepare_and_claim(dev)
             self.dev = dev
 
-    def _post(self, verb_name: str, body: dict, type_byte: int = 0x00,
-        read_response: bool = True) -> dict | None:
-        self._reconnect_if_needed()
-        packet = _build_packet(type_byte, f"POST {verb_name} 1", body)
-        self.dev.write(STATS_EP_OUT, packet)
-        if read_response:
-            return _read_response(self.dev)
+    def _drain(self):
+        """Buang ACK lama supaya antrean di cooler tidak menumpuk."""
+        try:
+            while True:
+                self.dev.read(STATS_EP_IN, PACKET_SIZE, timeout=5)
+        except usb.core.USBTimeoutError:
+            pass
+
+    def _wait_ack(self, seq: int, timeout: float = 2.0) -> dict | None:
+        """Tunggu ACK untuk `seq`. Return body-nya, atau None jika timeout."""
+        deadline = time.monotonic() + timeout
+        while (left := deadline - time.monotonic()) > 0:
+            try:
+                data = bytes(self.dev.read(STATS_EP_IN, PACKET_SIZE,
+                                           timeout=max(1, int(left * 1000))))
+                status, ack, body = _parse_response(data)
+            except usb.core.USBTimeoutError:
+                break
+            except (ValueError, IndexError):
+                continue  # frame bukan ACK
+            if ack == seq + 1:  # gaya TCP: ACK = SeqNumber + 1
+                if status != 200:
+                    raise RuntimeError(f"Cooler menolak perintah (status {status})")
+                return body
         return None
+
+    def _post(self, verb_name: str, body: dict, attempts: int = 3,
+              ack: bool = True) -> dict:
+        """Kirim POST dan pastikan di-ACK; kirim ulang jika tidak."""
+        self._reconnect_if_needed()
+        for _ in range(attempts):
+            self._drain()
+            packet, seq = _build_packet(f"POST {verb_name} 1", body)
+            self.dev.write(STATS_EP_OUT, packet)
+            if not ack:
+                return {}
+            resp = self._wait_ack(seq)
+            if resp is not None:
+                return resp
+        raise RuntimeError(f"Cooler tidak merespons '{verb_name}'")
 
     def send_stats(self, stats: dict):
         body = dict(stats)
+        body.pop('boardSource', None)
         body['timestamp'] = int(time.time() * 1000)
-        packet = _build_packet(type_byte=0x03, verb="STATE all 1", body=body)
+        packet, _ = _build_packet("STATE all 1", body)
         try:
+            self._drain()
             self.dev.write(STATS_EP_OUT, packet)
         except usb.core.USBError:
             self._reconnect_if_needed()
             self.dev.write(STATS_EP_OUT, packet)
-        self._seq += 1
+
+    def wake(self):
+        """
+        Bangunkan LCD dari standby sebelum mengirim media. Saat bangun, firmware
+        memuat ulang config lamanya dan menimpa playlist yang datang bersamaan.
+        """
+        self.send_stats(self._collect_stats())
+        time.sleep(1.5)
 
     def set_display_video(self, local_mp4: str, extra_media: list[str] | None = None):
         """
@@ -467,12 +569,18 @@ class RyujinIV:
                           untuk dimasukkan ke playlist setelah file baru.
                           Default: pakai builtin media files.
         """
-        # Auto-convert ke format yang kompatibel dengan cooler
-        converted_path = _convert_for_cooler(local_mp4)
-        filename    = os.path.basename(local_mp4)   # nama asli untuk playlist
-        upload_path = converted_path                  # path yang di-push (mungkin tmp)
+        upload_path = convert_for_cooler(local_mp4)
+        try:
+            self.upload(upload_path, cooler_filename(local_mp4), extra_media)
+        finally:
+            if upload_path != local_mp4:
+                os.unlink(upload_path)
+
+    def upload(self, upload_path: str, filename: str,
+               extra_media: list[str] | None = None):
+        """Kirim file yang SUDAH kompatibel ke cooler lalu tampilkan."""
         file_size   = os.path.getsize(upload_path)
-        device_path = f"/sdcard/pcMedia/{filename}"
+        device_path = f"{MEDIA_DIR}/{filename}"
 
         # --- Step 1: POST transport ---
         # Beritahu cooler bahwa kita akan mengirim file
@@ -482,25 +590,12 @@ class RyujinIV:
             "fileSize": file_size,
             "fileName": filename,
         })
-        if resp and resp.get("state") != "success":
+        if resp.get("state", "success") != "success":
             raise RuntimeError(f"Cooler menolak transport request: {resp}")
-        print(f"      Cooler ready, blockMaxSize={resp.get('blockMaxSize') if resp else 'unknown'}")
 
         # --- Step 2: ADB push ---
         print(f"[2/4] Pushing file via ADB...")
-        result = subprocess.run(
-            ["adb", "push", upload_path, device_path],
-            capture_output=True, text=True
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"ADB push gagal:\n{result.stderr}")
-        print(f"      Pushed: {result.stdout.strip()}")
-        # Hapus tmp file convert jika ada
-        if converted_path != local_mp4:
-            try:
-                os.unlink(converted_path)
-            except Exception:
-                pass
+        adb(self.serial, "push", upload_path, device_path, timeout=120)
 
         # --- Step 3: POST transported ---
         # Konfirmasi bahwa file sudah terkirim
@@ -508,35 +603,32 @@ class RyujinIV:
         self._post("transported", {
             "md5":      "todo",   # Armoury Crate juga mengirim "todo" - tidak diverifikasi
             "fileName": filename,
-        }, read_response=False)
+        }, ack=False)   # firmware tidak pernah membalas perintah ini
 
         # --- Step 4: POST waterBlockScreenId ---
         # Set playlist: file baru di index 0 agar tampil pertama
         print(f"[4/4] Setting display playlist...")
         playlist = [filename] + (extra_media if extra_media is not None else BUILTIN_MEDIA)
 
+        self._apply_playlist(playlist)
+
+        print(f"Done! '{filename}' sekarang tampil di LCD.")
+
+    def _apply_playlist(self, playlist: list[str]):
         self._post("waterBlockScreenId", {
             "id":         "Customization",
             "screenMode": "Full Screen",
             "playMode":   "Single",
             "media":      playlist,
             "settings": {
-                "titleColor":   "#E5252B",
-                "contentColor": "#FFFFFF",
+                "titleColor":   self.display["titleColor"],
+                "contentColor": self.display["contentColor"],
                 "filter":       {"value": None, "opacity": 100},
                 "badges":       [],
             },
-            "sysinfoDisplay": [
-                "CPU Temperature",
-                "GPU Temperature",
-                "CPU Usage",
-                "Motherboard Temperature",
-                "GPU Usage",
-                "Date&Time",
-            ],
-        }, type_byte=0x02, read_response=False)
-
-        print(f"Done! '{filename}' sekarang tampil di LCD.")
+            # Selalu 6 slot: slot yang tidak dikirim tidak dibersihkan firmware
+            "sysinfoDisplay": (list(self.display["sysinfo"]) + [""] * 6)[:6],
+        })
 
     def set_active_media(self, filename: str):
         """
@@ -545,35 +637,17 @@ class RyujinIV:
         Args:
             filename: nama file di /sdcard/pcMedia/, contoh "RYUO_IV_HW_Info_01.mp4"
         """
+        filename = filename.removeprefix('pcMediaPreset/')
         playlist = [filename] + [m for m in BUILTIN_MEDIA if m != filename]
 
-        self._post("waterBlockScreenId", {
-            "id":         "Customization",
-            "screenMode": "Full Screen",
-            "playMode":   "Single",
-            "media":      playlist,
-            "settings": {
-                "titleColor":   "#E5252B",
-                "contentColor": "#FFFFFF",
-                "filter":       {"value": None, "opacity": 100},
-                "badges":       [],
-            },
-            "sysinfoDisplay": [
-                "CPU Temperature",
-                "GPU Temperature",
-                "CPU Usage",
-                "Motherboard Temperature",
-                "GPU Usage",
-                "Date&Time",
-            ],
-        }, type_byte=0x02, read_response=False)
+        self._apply_playlist(playlist)
 
         print(f"Done! '{filename}' sekarang tampil di LCD.")
 
     def run_stats_loop(self, interval: float = 1.0):
         """Loop utama untuk kirim stats tiap `interval` detik.
         Tahan terhadap USB error (auto-reconnect) dan berhenti rapi
-        saat menerima SIGTERM (systemd stop) atau Ctrl+C.
+        saat menerima SIGTERM atau Ctrl+C.
         """
         import psutil
         print("Starting stats loop. Ctrl+C / SIGTERM to stop.")
@@ -586,6 +660,7 @@ class RyujinIV:
                     # Device sempat hilang (misal setelah ADB restart / suspend)
                     print(f"  [warn] USB error di loop: {e} — mencoba reconnect...")
                     try:
+                        self.close()
                         self.dev = self._connect()
                     except Exception as e2:
                         print(f"  [warn] Reconnect gagal: {e2} — retry nanti")
@@ -598,43 +673,31 @@ class RyujinIV:
 
     @staticmethod
     def _collect_stats() -> dict:
-        import psutil, subprocess, re
+        import psutil
 
         cpu   = psutil.cpu_percent(interval=None)
         mem   = psutil.virtual_memory()
         net   = psutil.net_io_counters()
         freq  = psutil.cpu_freq()
 
-        # CPU temp dari k10temp (AMD Ryzen) — pakai Tctl
+        try:
+            temps = psutil.sensors_temperatures()
+        except Exception:
+            temps = {}
+
+        # CPU temp: k10temp/Tctl (AMD) atau coretemp/Package (Intel)
         cpu_temp = 0
-        try:
-            temps = psutil.sensors_temperatures()
-            k10 = temps.get('k10temp', [])
-            for s in k10:
-                if s.label == 'Tctl':
-                    cpu_temp = int(s.current)
-                    break
-        except Exception:
-            pass
+        for s in temps.get('k10temp', []) + temps.get('coretemp', []):
+            if s.label == 'Tctl' or s.label.startswith('Package'):
+                cpu_temp = int(s.current)
+                break
 
-        # GPU — auto-detect NVIDIA (nvidia-smi) atau AMD (sysfs amdgpu)
         g = _collect_gpu_stats()
-        gpu_temp      = g["temperature"]
-        gpu_load      = g["load"]
-        gpu_fan       = g["fan"]
-        gpu_power     = g["power"]
-        gpu_mem_used  = g["mem_used"]
-        gpu_mem_total = g["mem_total"]
+        board_temp, board_source = motherboard_temp(temps)
 
-        # RAM speed dari spd5118 (DDR5) — ambil rata-rata yang non-zero
-        mem_temp = 0
-        try:
-            temps = psutil.sensors_temperatures()
-            spd = [s.current for s in temps.get('spd5118', []) if s.current > 0]
-            if spd:
-                mem_temp = int(sum(spd) / len(spd))
-        except Exception:
-            pass
+        # Suhu RAM dari spd5118 (DDR5) — rata-rata semua keping
+        spd = [s.current for s in temps.get('spd5118', []) if s.current > 0]
+        mem_temp = int(sum(spd) / len(spd)) if spd else 0
 
         fans = []
         try:
@@ -658,7 +721,7 @@ class RyujinIV:
                 "used":        int(mem.used    / 1024 / 1024),
                 "load":        int(mem.percent),
                 "temperature": mem_temp,
-                "speed":       3200,  # DDR5-6000 (sesuaikan jika beda)
+                "speed":       ram_info()[1],
             },
             "cpu": {
                 "load":               int(cpu),
@@ -670,62 +733,35 @@ class RyujinIV:
                 "usage":              int(cpu),
             },
             "gpu": {
-                "hasDedicated": gpu_mem_total > 0 or gpu_load > 0 or gpu_temp > 0,
-                "load":         gpu_load,
-                "temperature":  gpu_temp,
-                "fan":          gpu_fan,
-                "readSpeed":    gpu_mem_used,
-                "writeSpeed":   gpu_mem_total,
+                "hasDedicated": g["mem_total"] > 0,
+                "load":         g["load"],
+                "temperature":  g["temperature"],
+                "fan":          g["fan"],
+                "speed":        g["clock"],
+                "power":        g["power"],
+                "readSpeed":    g["mem_used"],
+                "writeSpeed":   g["mem_total"],
             },
+            "motherboard":        {"temperature": board_temp},
+            "boardSource":        board_source,   # hanya untuk GUI
             "fans":               fans,
-            "chipsetTemperature": 0,
         }
 
 
-# ── CLI / service usage ─────────────────────────────────────────────────────
+# ── CLI ─────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import sys
 
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     cooler = RyujinIV()
-
-    # Prioritas: argumen CLI > env var ROG_DEFAULT_MEDIA (dipakai oleh systemd)
-    arg = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("ROG_DEFAULT_MEDIA")
-
-    if arg:
-        # Retry beberapa kali — di awal boot, perintah pertama ke cooler
-        # kadang belum diterima (firmware masih init). Tanpa media aktif,
-        # layar cuma hitam.
-        for attempt in range(1, 4):
-            try:
-                if os.path.isfile(arg):
-                    cooler.set_display_video(arg)
-                else:
-                    cooler.set_active_media(arg)
-                print(f"  [info] Media aktif: {arg}")
-                break
-            except Exception as e:
-                print(f"  [warn] Gagal set media '{arg}' "
-                      f"(attempt {attempt}/3): {e}")
-                time.sleep(3)
+    if len(sys.argv) > 1:
+        arg = sys.argv[1]
+        cooler.wake()
+        if arg not in BUILTIN_MEDIA and os.path.isfile(arg):
+            cooler.set_display_video(arg)
         else:
-            # Gagal semua — stats loop tetap jalan supaya service tidak mati
-            print(f"  [warn] Menyerah set media '{arg}', lanjut stats loop")
-
-    # Brightness LCD via ADB (default 255 = maksimal). Set ROG_BRIGHTNESS=0
-    # untuk skip. ADB butuh waktu detect device saat boot → retry.
-    brightness = int(os.environ.get("ROG_BRIGHTNESS", "255"))
-    if brightness > 0:
-        for attempt in range(1, 4):
-            try:
-                cooler.set_brightness(brightness)
-                break
-            except Exception as e:
-                print(f"  [warn] Set brightness gagal (attempt {attempt}/3): {e}")
-                time.sleep(3)
-        else:
-            print("  [warn] Menyerah set brightness, lanjut stats loop")
+            cooler.set_active_media(arg)
 
     # Stats loop tetap jalan (ini yang jaga display tidak reset)
     cooler.run_stats_loop()
-
     cooler.close()
